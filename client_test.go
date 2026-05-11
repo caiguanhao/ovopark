@@ -119,6 +119,15 @@ func TestGetPlaybackURL(t *testing.T) {
 		if req.DeviceID != 5659155 {
 			t.Errorf("expected deviceId 5659155, got %d", req.DeviceID)
 		}
+		if req.IsSlave != 0 {
+			t.Errorf("expected isSlave 0, got %d", req.IsSlave)
+		}
+		if req.RealPlayType != 1 {
+			t.Errorf("expected realPlayType 1, got %d", req.RealPlayType)
+		}
+		if req.PlayCloudMediaFlag != 0 {
+			t.Errorf("expected playCloudMediaFlag 0, got %d", req.PlayCloudMediaFlag)
+		}
 		w.Write(wrapResponse(t, playback))
 	})
 	defer ts.Close()

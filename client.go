@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"runtime"
+	"strings"
 	"time"
 )
 
@@ -40,10 +43,14 @@ type Client struct {
 	timezone       string
 	goos           string
 	browserEncoded string
+	debug          bool
+	debugWriter    io.Writer
 }
 
 // NewClient creates a new Client with default settings.
 func NewClient() *Client {
+	jar, _ := cookiejar.New(nil)
+
 	osName := runtime.GOOS
 	switch osName {
 	case "darwin":
@@ -55,7 +62,7 @@ func NewClient() *Client {
 	}
 
 	return &Client{
-		httpClient:     &http.Client{Timeout: 30 * time.Second},
+		httpClient:     &http.Client{Timeout: 30 * time.Second, Jar: jar},
 		bossBaseURL:    BossAPIBase,
 		wwwBaseURL:     WWWAPIBase,
 		language:       defaultLanguage,
@@ -80,9 +87,28 @@ func (c *Client) SetDeviceSerialNo(serialNo string) {
 	c.deviceSerialNo = serialNo
 }
 
+// DeviceSerialNo returns the device serial number.
+func (c *Client) DeviceSerialNo() string {
+	return c.deviceSerialNo
+}
+
 // SetLanguage sets the language for the auth header (e.g., "SIMPLIFIED_CHINESE").
 func (c *Client) SetLanguage(lang string) {
 	c.language = lang
+}
+
+// SetDebug enables or disables debug logging of requests and responses.
+// Debug output is written to stderr by default.
+func (c *Client) SetDebug(enable bool) {
+	c.debug = enable
+	if enable && c.debugWriter == nil {
+		c.debugWriter = os.Stderr
+	}
+}
+
+// SetDebugWriter sets the writer for debug output.
+func (c *Client) SetDebugWriter(w io.Writer) {
+	c.debugWriter = w
 }
 
 // SetTimezone sets the timezone for the auth header (e.g., "GMT+8:00").
@@ -91,7 +117,11 @@ func (c *Client) SetTimezone(tz string) {
 }
 
 // authHeader builds the ovo-authorization header value.
+// Returns empty string when no ticket is set, so the header can be omitted.
 func (c *Client) authHeader() string {
+	if c.ticket == "" {
+		return ""
+	}
 	return fmt.Sprintf("%s %s %s %s %s %s %s",
 		c.ticket,
 		c.goos,
@@ -156,13 +186,25 @@ func (c *Client) doRequest(method, urlStr string, body []byte, contentType strin
 	}
 
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("ovo-authorization", c.authHeader())
+	if auth := c.authHeader(); auth != "" {
+		req.Header.Set("ovo-authorization", auth)
+	}
 	req.Header.Set("eagleeye-sessionid", genRandomHex(24))
 	req.Header.Set("eagleeye-traceid", genRandomHex(32))
 	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
 
 	if contentType != "" && body != nil {
 		req.Header.Set("Content-Type", contentType)
+	}
+
+	if c.debug {
+		c.debugf(">>> %s %s", method, urlStr)
+		for k, vs := range req.Header {
+			c.debugf(">>> %s: %s", k, strings.Join(vs, "; "))
+		}
+		if body != nil {
+			c.debugf(">>> %s", truncate(body, 2000))
+		}
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -174,6 +216,14 @@ func (c *Client) doRequest(method, urlStr string, body []byte, contentType strin
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return fmt.Errorf("read response: %w", err)
+	}
+
+	if c.debug {
+		c.debugf("<<< %d %s", resp.StatusCode, resp.Status)
+		for k, vs := range resp.Header {
+			c.debugf("<<< %s: %s", k, strings.Join(vs, "; "))
+		}
+		c.debugf("<<< %s", truncate(respBody, 2000))
 	}
 
 	var apiResp APIResponse
@@ -191,6 +241,69 @@ func (c *Client) doRequest(method, urlStr string, body []byte, contentType strin
 	}
 
 	return nil
+}
+
+// doRawRequest performs an HTTP request and returns the raw response body.
+// Unlike doRequest, it does NOT wrap the response in APIResponse.
+func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType string) ([]byte, error) {
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+
+	req, err := http.NewRequest(method, urlStr, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if auth := c.authHeader(); auth != "" {
+		req.Header.Set("ovo-authorization", auth)
+	}
+	req.Header.Set("eagleeye-sessionid", genRandomHex(24))
+	req.Header.Set("eagleeye-traceid", genRandomHex(32))
+	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
+
+	if contentType != "" && body != nil {
+		req.Header.Set("Content-Type", contentType)
+	}
+
+	if c.debug {
+		c.debugf(">>> %s %s", method, urlStr)
+		for k, vs := range req.Header {
+			c.debugf(">>> %s: %s", k, strings.Join(vs, "; "))
+		}
+		if body != nil {
+			c.debugf(">>> %s", truncate(body, 2000))
+		}
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+
+	if c.debug {
+		c.debugf("<<< %d %s", resp.StatusCode, resp.Status)
+		for k, vs := range resp.Header {
+			c.debugf("<<< %s: %s", k, strings.Join(vs, "; "))
+		}
+		c.debugf("<<< %s", truncate(respBody, 2000))
+	}
+
+	return respBody, nil
+}
+
+func (c *Client) debugf(format string, args ...any) {
+	if c.debugWriter != nil {
+		fmt.Fprintf(c.debugWriter, format+"\n", args...)
+	}
 }
 
 func truncate(b []byte, n int) string {

@@ -22,6 +22,7 @@ type Store struct {
 	CreateTime         string  `json:"createTime"`
 	DeviceRegisterTime string  `json:"deviceRegisterTime"`
 	VideoCount         int     `json:"videocount"`
+	DevCount           int     `json:"devCount"`
 	GroupID            int64   `json:"groupId"`
 	OrganizeID         int64   `json:"organizeId"`
 	OrganizeName       string  `json:"organizeName"`
@@ -131,8 +132,9 @@ type CostInfo struct {
 
 // UserInfo represents the authenticated user.
 type UserInfo struct {
-	ID        int64  `json:"id"`
-	UserName  string `json:"userName"`
-	GroupID   int64  `json:"groupId"`
-	GroupName string `json:"groupName"`
+	ID           int64  `json:"id"`
+	UserName     string `json:"userName"`
+	GroupID      int64  `json:"groupId"`
+	GroupName    string `json:"groupName"`
+	EnterpriseID int64  `json:"enterpriseId"`
 }

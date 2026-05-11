@@ -4,7 +4,10 @@ import "encoding/json"
 
 // startNewMediaPlayRequest is the payload for starting a new media playback session.
 type startNewMediaPlayRequest struct {
-	DeviceID int64 `json:"deviceId"`
+	DeviceID           int64 `json:"deviceId"`
+	IsSlave            int   `json:"isSlave"`
+	RealPlayType       int   `json:"realPlayType"`
+	PlayCloudMediaFlag int   `json:"playCloudMediaFlag"`
 }
 
 // GetPlaybackURL starts a new media playback session and returns all stream URLs.
@@ -12,7 +15,12 @@ type startNewMediaPlayRequest struct {
 // The returned PlaybackInfo contains FLV, HLS, RTMP, RTSP, and MP4 stream URLs.
 // Use TLSFLV or TLSHLS for HTTPS playback.
 func (c *Client) GetPlaybackURL(deviceID int64) (*PlaybackInfo, error) {
-	req := startNewMediaPlayRequest{DeviceID: deviceID}
+	req := startNewMediaPlayRequest{
+		DeviceID:           deviceID,
+		IsSlave:            0,
+		RealPlayType:       1,
+		PlayCloudMediaFlag: 0,
+	}
 
 	var info PlaybackInfo
 	if err := c.doBossPOST("/ovopark-device/video/startNewMediaPlay", req, &info); err != nil {
