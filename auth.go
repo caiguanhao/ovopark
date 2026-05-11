@@ -4,6 +4,8 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -76,19 +78,21 @@ type loginResponse struct {
 func (c *Client) InitSession() error {
 	resp, err := c.httpClient.Get(c.wwwURL("/login"))
 	if err != nil {
-		return err
+		return fmt.Errorf("init session: %w", err)
 	}
+	io.CopyN(io.Discard, resp.Body, 1)
 	resp.Body.Close()
 
-	c.extractDeviceSerialNo()
+	c.extractCookie("ovo_deviceSerialNo", &c.deviceSerialNo)
 	return nil
 }
 
-func (c *Client) extractDeviceSerialNo() {
+func (c *Client) extractCookie(name string, dst *string) {
 	u, _ := url.Parse(c.wwwBaseURL)
 	for _, cookie := range c.httpClient.Jar.Cookies(u) {
-		if cookie.Name == "ovo_deviceSerialNo" && cookie.Value != "" {
-			c.deviceSerialNo = cookie.Value
+		if cookie.Name == name && cookie.Value != "" {
+			*dst = cookie.Value
+			return
 		}
 	}
 }
@@ -117,11 +121,11 @@ func (c *Client) Login(req LoginRequest) (*UserInfo, error) {
 
 	c.ticket = loginResp.Token
 	if c.ticket == "" {
-		c.extractTicketFromCookies()
+		c.extractCookie("ovo_ticket", &c.ticket)
 	}
 	c.deviceSerialNo = loginResp.DeviceSerialNo
 	if c.deviceSerialNo == "" {
-		c.extractDeviceSerialNo()
+		c.extractCookie("ovo_deviceSerialNo", &c.deviceSerialNo)
 	}
 
 	return &UserInfo{
@@ -143,15 +147,6 @@ func (e *LoginError) Error() string {
 		return e.Description
 	}
 	return "login failed: " + e.Result
-}
-
-func (c *Client) extractTicketFromCookies() {
-	u, _ := url.Parse(c.wwwBaseURL)
-	for _, cookie := range c.httpClient.Jar.Cookies(u) {
-		if cookie.Name == "ovo_ticket" && cookie.Value != "" {
-			c.ticket = cookie.Value
-		}
-	}
 }
 
 // RefreshToken refreshes the authentication ticket.

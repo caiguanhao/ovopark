@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 )
 
@@ -195,8 +196,18 @@ func TestAuthHeader(t *testing.T) {
 	c.SetLanguage("SIMPLIFIED_CHINESE")
 	c.SetTimezone("GMT+8:00")
 
+	osName := runtime.GOOS
+	switch osName {
+	case "darwin":
+		osName = "MacOS"
+	case "linux":
+		osName = "Linux"
+	case "windows":
+		osName = "Windows"
+	}
+
 	header := c.authHeader()
-	expected := "abc123 MacOS 1.0 SIMPLIFIED_CHINESE GMT+8:00 Chrome%E6%B5%8F%E8%A7%88%E5%99%A8 def456"
+	expected := "abc123 " + osName + " 1.0 SIMPLIFIED_CHINESE GMT+8:00 Chrome%E6%B5%8F%E8%A7%88%E5%99%A8 def456"
 	if header != expected {
 		t.Errorf("unexpected auth header:\n  got: %s\n  want: %s", header, expected)
 	}

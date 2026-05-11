@@ -26,10 +26,13 @@ const (
 	defaultTimezone = "GMT+8:00"
 )
 
-func genRandomHex(n int) string {
-	b := make([]byte, n/2+1)
-	rand.Read(b)
-	return hex.EncodeToString(b)[:n]
+func genEagleEyeIDs() (sessionID, traceID string) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand.Read failed: " + err.Error())
+	}
+	h := hex.EncodeToString(b)
+	return h[:24], h
 }
 
 // Client is the OvoPark API client.
@@ -155,11 +158,6 @@ func (c *Client) doBossPOST(path string, body, v any) error {
 	return c.doRequest("POST", c.bossURL(path), bodyBytes, "application/json;charset=UTF-8", v)
 }
 
-// doBossPOSTForm performs a form-encoded POST request to boss.ovopark.com.
-func (c *Client) doBossPOSTForm(path string, form url.Values, v any) error {
-	return c.doRequest("POST", c.bossURL(path), []byte(form.Encode()), "application/x-www-form-urlencoded", v)
-}
-
 // doWWWGET performs a GET request to www.ovopark.com.
 func (c *Client) doWWWGET(path string, v any) error {
 	return c.doRequest("GET", c.wwwURL(path), nil, "application/x-www-form-urlencoded", v)
@@ -174,77 +172,7 @@ func (c *Client) doWWWPOST(path string, body, v any) error {
 	return c.doRequest("POST", c.wwwURL(path), bodyBytes, "application/json;charset=UTF-8", v)
 }
 
-func (c *Client) doRequest(method, urlStr string, body []byte, contentType string, v any) error {
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-
-	req, err := http.NewRequest(method, urlStr, bodyReader)
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
-	}
-
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	if auth := c.authHeader(); auth != "" {
-		req.Header.Set("ovo-authorization", auth)
-	}
-	req.Header.Set("eagleeye-sessionid", genRandomHex(24))
-	req.Header.Set("eagleeye-traceid", genRandomHex(32))
-	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
-
-	if contentType != "" && body != nil {
-		req.Header.Set("Content-Type", contentType)
-	}
-
-	if c.debug {
-		c.debugf(">>> %s %s", method, urlStr)
-		for k, vs := range req.Header {
-			c.debugf(">>> %s: %s", k, strings.Join(vs, "; "))
-		}
-		if body != nil {
-			c.debugf(">>> %s", truncate(body, 2000))
-		}
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("read response: %w", err)
-	}
-
-	if c.debug {
-		c.debugf("<<< %d %s", resp.StatusCode, resp.Status)
-		for k, vs := range resp.Header {
-			c.debugf("<<< %s: %s", k, strings.Join(vs, "; "))
-		}
-		c.debugf("<<< %s", truncate(respBody, 2000))
-	}
-
-	var apiResp APIResponse
-	apiResp.Data = v
-	if err := json.Unmarshal(respBody, &apiResp); err != nil {
-		return fmt.Errorf("unmarshal response: %w (body: %s)", err, truncate(respBody, 200))
-	}
-
-	if apiResp.Code != "0" && apiResp.Code != "" {
-		return &APIError{
-			Code:      apiResp.Code,
-			Message:   apiResp.Message,
-			RequestID: apiResp.RequestID,
-		}
-	}
-
-	return nil
-}
-
 // doRawRequest performs an HTTP request and returns the raw response body.
-// Unlike doRequest, it does NOT wrap the response in APIResponse.
 func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType string) ([]byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
@@ -260,8 +188,9 @@ func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType st
 	if auth := c.authHeader(); auth != "" {
 		req.Header.Set("ovo-authorization", auth)
 	}
-	req.Header.Set("eagleeye-sessionid", genRandomHex(24))
-	req.Header.Set("eagleeye-traceid", genRandomHex(32))
+	sessionID, traceID := genEagleEyeIDs()
+	req.Header.Set("eagleeye-sessionid", sessionID)
+	req.Header.Set("eagleeye-traceid", traceID)
 	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
 
 	if contentType != "" && body != nil {
@@ -300,17 +229,43 @@ func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType st
 	return respBody, nil
 }
 
+func (c *Client) doRequest(method, urlStr string, body []byte, contentType string, v any) error {
+	respBody, err := c.doRawRequest(method, urlStr, body, contentType)
+	if err != nil {
+		return err
+	}
+
+	var apiResp APIResponse
+	apiResp.Data = v
+	if err := json.Unmarshal(respBody, &apiResp); err != nil {
+		return fmt.Errorf("unmarshal response: %w (body: %s)", err, truncate(respBody, 200))
+	}
+
+	if apiResp.Code != "0" && apiResp.Code != "" {
+		return &APIError{
+			Code:      apiResp.Code,
+			Message:   apiResp.Message,
+			RequestID: apiResp.RequestID,
+		}
+	}
+
+	return nil
+}
+
 func (c *Client) debugf(format string, args ...any) {
 	if c.debugWriter != nil {
 		fmt.Fprintf(c.debugWriter, format+"\n", args...)
 	}
 }
 
-func truncate(b []byte, n int) string {
+func truncate(b []byte, n int) []byte {
 	if len(b) <= n {
-		return string(b)
+		return b
 	}
-	return string(b[:n]) + "..."
+	trunc := make([]byte, n+3)
+	copy(trunc, b[:n])
+	copy(trunc[n:], []byte("..."))
+	return trunc
 }
 
 // APIError represents an error returned by the OvoPark API.

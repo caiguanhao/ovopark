@@ -32,17 +32,11 @@ func (c *Client) ListStores(enterpriseID int64, pageNumber, pageSize int) ([]Sto
 	}
 
 	req := getNewDepartmentsRequest{
-		EnterpriseID:     enterpriseID,
-		PageNumber:       pageNumber,
-		PageSize:         pageSize,
-		DeptName:         "",
-		LinkType:         0,
-		NodeIDs:          nil,
-		OpenStatusList:   []int{},
-		DepartmentType:   []int{},
-		IsHasDeviceNum:   nil,
-		FilterCloseStore: false,
-		ShowSuperDep:     false,
+		EnterpriseID:   enterpriseID,
+		PageNumber:     pageNumber,
+		PageSize:       pageSize,
+		OpenStatusList: []int{},
+		DepartmentType: []int{},
 	}
 
 	var result storeListResponse
@@ -72,7 +66,7 @@ type getSimpleDepartmentsTreeRequest struct {
 func (c *Client) GetStoreTree(groupID int64, nodeID string) ([]TreeNode, error) {
 	id := nodeID
 	if id == "" {
-		id = "G_" + formatInt(groupID)
+		id = "G_" + strconv.FormatInt(groupID, 10)
 	}
 
 	req := getSimpleDepartmentsTreeRequest{
@@ -93,25 +87,20 @@ func (c *Client) GetStoreTree(groupID int64, nodeID string) ([]TreeNode, error) 
 		return nil, err
 	}
 
-	// The API sometimes returns a wrapped array inside "data", sometimes directly.
-	// Try both formats.
 	var nodes []TreeNode
-	if err := json.Unmarshal(result, &nodes); err == nil {
-		return nodes, nil
+	if err := json.Unmarshal(result, &nodes); err != nil {
+		return nil, err
 	}
-	return nodes, json.Unmarshal(result, &nodes)
+	return nodes, nil
 }
 
 // GetStoreCountByLocation returns store counts grouped by location for map display.
 func (c *Client) GetStoreCountByLocation(groupID int64) (json.RawMessage, error) {
 	var result json.RawMessage
-	path := "/ovopark-organize/departments/getDepNumByLocation?groupId=" + formatInt(groupID)
+	path := "/ovopark-organize/departments/getDepNumByLocation?groupId=" + strconv.FormatInt(groupID, 10)
 	if err := c.doBossGET(path, &result); err != nil {
 		return nil, err
 	}
 	return result, nil
 }
 
-func formatInt(n int64) string {
-	return strconv.FormatInt(n, 10)
-}

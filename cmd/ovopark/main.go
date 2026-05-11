@@ -18,21 +18,25 @@ import (
 )
 
 var (
-	mpvProcs   []*os.Process
-	mpvProcsMu sync.Mutex
+	mpvCmds   []*exec.Cmd
+	mpvCmdsMu sync.Mutex
+	shutdown  = make(chan struct{})
 )
 
 func trackMPV(cmd *exec.Cmd) {
-	mpvProcsMu.Lock()
-	mpvProcs = append(mpvProcs, cmd.Process)
-	mpvProcsMu.Unlock()
+	mpvCmdsMu.Lock()
+	mpvCmds = append(mpvCmds, cmd)
+	mpvCmdsMu.Unlock()
+	go func() {
+		cmd.Wait()
+	}()
 }
 
 func killAllMPV() {
-	mpvProcsMu.Lock()
-	defer mpvProcsMu.Unlock()
-	for _, p := range mpvProcs {
-		p.Signal(syscall.SIGTERM)
+	mpvCmdsMu.Lock()
+	defer mpvCmdsMu.Unlock()
+	for _, cmd := range mpvCmds {
+		cmd.Process.Signal(syscall.SIGTERM)
 	}
 }
 
@@ -44,7 +48,7 @@ func main() {
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 		<-ch
 		killAllMPV()
-		os.Exit(0)
+		close(shutdown)
 	}()
 
 	debug := flag.Bool("debug", false, "打印所有 HTTP 请求和响应")
@@ -267,7 +271,7 @@ func openDevices(client *ovopark.Client, devices []ovopark.Device) {
 	batch := n > 1
 
 	if batch {
-		openBatch(client, devices)
+		openBatch(client, devices, cols)
 	} else {
 		d := devices[0]
 		fmt.Printf("\n%s\n", d.DeviceName)
@@ -295,7 +299,7 @@ func openDevices(client *ovopark.Client, devices []ovopark.Device) {
 	}
 }
 
-func openBatch(client *ovopark.Client, devices []ovopark.Device) {
+func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
 	n := len(devices)
 	conc := runtime.NumCPU()
 	sem := make(chan struct{}, conc)
@@ -318,7 +322,7 @@ func openBatch(client *ovopark.Client, devices []ovopark.Device) {
 			defer func() { <-sem }()
 
 			r := result{idx: i, name: d.DeviceName}
-			r.geometry = mpvGeometry(i, n)
+			r.geometry = mpvGeometry(i, cols, n)
 
 			fmt.Printf("[%d/%d] 正在获取 %s 的直播地址...\n", i+1, n, d.DeviceName)
 			playback, err := client.GetPlaybackURL(d.DeviceID)
@@ -383,11 +387,11 @@ func arrange(size int) (rows, cols int) {
 	return
 }
 
-func mpvGeometry(nth, size int) string {
+func mpvGeometry(nth, cols, size int) string {
 	if size <= 1 {
 		return ""
 	}
-	rows, cols := arrange(size)
+	rows := int(math.Ceil(float64(size) / float64(cols)))
 	cp := 0
 	if cols > 1 {
 		cp = int(math.Floor(100 / float64(cols-1)))
