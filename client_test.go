@@ -10,7 +10,10 @@ import (
 
 func newTestServer(handler http.HandlerFunc) (*httptest.Server, *Client) {
 	ts := httptest.NewServer(handler)
-	c := NewClient()
+	c, err := NewClient()
+	if err != nil {
+		panic(err)
+	}
 	c.SetTicket("test-ticket")
 	c.SetDeviceSerialNo("test-device-serial")
 	c.bossBaseURL = ts.URL
@@ -190,7 +193,10 @@ func TestParseCostInfo(t *testing.T) {
 }
 
 func TestAuthHeader(t *testing.T) {
-	c := NewClient()
+	c, err := NewClient()
+	if err != nil {
+		t.Fatal(err)
+	}
 	c.SetTicket("abc123")
 	c.SetDeviceSerialNo("def456")
 	c.SetLanguage("SIMPLIFIED_CHINESE")

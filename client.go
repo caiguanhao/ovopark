@@ -26,20 +26,22 @@ const (
 	defaultTimezone = "GMT+8:00"
 )
 
-func genEagleEyeIDs() (sessionID, traceID string) {
+func genEagleEyeIDs() (sessionID, traceID string, err error) {
 	b := make([]byte, 16)
 	if _, err := rand.Read(b); err != nil {
-		panic("crypto/rand.Read failed: " + err.Error())
+		return "", "", fmt.Errorf("generate eagleeye IDs: %w", err)
 	}
 	h := hex.EncodeToString(b)
-	return h[:24], h
+	return h[:24], h, nil
 }
 
 // Client is the OvoPark API client.
+// Setters are not goroutine-safe; configure the client before making concurrent requests.
 type Client struct {
 	httpClient     *http.Client
 	bossBaseURL    string
 	wwwBaseURL     string
+	wwwParsedURL   *url.URL
 	ticket         string
 	deviceSerialNo string
 	language       string
@@ -51,8 +53,16 @@ type Client struct {
 }
 
 // NewClient creates a new Client with default settings.
-func NewClient() *Client {
-	jar, _ := cookiejar.New(nil)
+func NewClient() (*Client, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, fmt.Errorf("create cookie jar: %w", err)
+	}
+
+	wwwURL, err := url.Parse(WWWAPIBase)
+	if err != nil {
+		return nil, fmt.Errorf("parse www base URL: %w", err)
+	}
 
 	osName := runtime.GOOS
 	switch osName {
@@ -68,11 +78,12 @@ func NewClient() *Client {
 		httpClient:     &http.Client{Timeout: 30 * time.Second, Jar: jar},
 		bossBaseURL:    BossAPIBase,
 		wwwBaseURL:     WWWAPIBase,
+		wwwParsedURL:   wwwURL,
 		language:       defaultLanguage,
 		timezone:       defaultTimezone,
 		goos:           osName,
 		browserEncoded: url.QueryEscape("Chrome浏览器"),
-	}
+	}, nil
 }
 
 // SetHTTPClient overrides the default HTTP client.
@@ -188,7 +199,10 @@ func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType st
 	if auth := c.authHeader(); auth != "" {
 		req.Header.Set("ovo-authorization", auth)
 	}
-	sessionID, traceID := genEagleEyeIDs()
+	sessionID, traceID, err := genEagleEyeIDs()
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("eagleeye-sessionid", sessionID)
 	req.Header.Set("eagleeye-traceid", traceID)
 	req.Header.Set("eagleeye-pappname", eagleEyeAppName)

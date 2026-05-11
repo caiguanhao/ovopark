@@ -2,8 +2,12 @@ package ovopark
 
 import (
 	"encoding/json"
+	"errors"
 	"strconv"
 )
+
+// ErrDeviceNotFound is returned by GetDevice when no device matches the given ID.
+var ErrDeviceNotFound = errors.New("device not found")
 
 // ListDevices lists all cameras/devices for a given store.
 // deptID is the store/Department ID from ListStores or GetStoreTree.
@@ -33,7 +37,7 @@ func (c *Client) GetDevice(deptID, deviceID int64) (*Device, error) {
 			return &devices[i], nil
 		}
 	}
-	return nil, nil
+	return nil, ErrDeviceNotFound
 }
 
 // GetShopCountStatics returns shop and device count statistics for a group.

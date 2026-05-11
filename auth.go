@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -80,16 +79,18 @@ func (c *Client) InitSession() error {
 	if err != nil {
 		return fmt.Errorf("init session: %w", err)
 	}
-	io.CopyN(io.Discard, resp.Body, 1)
-	resp.Body.Close()
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("init session: HTTP %d", resp.StatusCode)
+	}
 
 	c.extractCookie("ovo_deviceSerialNo", &c.deviceSerialNo)
 	return nil
 }
 
 func (c *Client) extractCookie(name string, dst *string) {
-	u, _ := url.Parse(c.wwwBaseURL)
-	for _, cookie := range c.httpClient.Jar.Cookies(u) {
+	for _, cookie := range c.httpClient.Jar.Cookies(c.wwwParsedURL) {
 		if cookie.Name == name && cookie.Value != "" {
 			*dst = cookie.Value
 			return

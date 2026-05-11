@@ -20,7 +20,6 @@ import (
 var (
 	mpvCmds   []*exec.Cmd
 	mpvCmdsMu sync.Mutex
-	shutdown  = make(chan struct{})
 )
 
 func trackMPV(cmd *exec.Cmd) {
@@ -48,14 +47,18 @@ func main() {
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 		<-ch
 		killAllMPV()
-		close(shutdown)
+		os.Exit(0)
 	}()
 
 	debug := flag.Bool("debug", false, "打印所有 HTTP 请求和响应")
 	tokenFile := flag.String("token-file", "ovopark.token.json", "token 保存路径")
 	flag.Parse()
 
-	client := ovopark.NewClient()
+	client, err := ovopark.NewClient()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create client: %v\n", err)
+		os.Exit(1)
+	}
 	client.SetDebug(*debug)
 
 	fmt.Println("=== 万店掌 (OvoPark) 客户端 ===")
