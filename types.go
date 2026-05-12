@@ -114,10 +114,11 @@ type PlaybackInfo struct {
 	FPS                *int   `json:"fps"`
 	MJPEG              string `json:"mjpeg"`
 	TLSMJPEG           string `json:"tlsmjpeg"`
-	SessionID          string `json:"sessionId"`
-	MainDeviceType     string `json:"mainDeviceType"`
-	MainDeviceVersion  string `json:"mainDeviceVersion"`
-	NewMediaType       bool   `json:"newMediaType"`
+	SessionID             string `json:"sessionId"`
+	MainDeviceType        string `json:"mainDeviceType"`
+	MainDeviceVersion     string `json:"mainDeviceVersion"`
+	NewMediaType          bool   `json:"newMediaType"`
+	NetworkQualityQryAddr string `json:"networkQualityQryAddr"`
 }
 
 // CostInfo is parsed from the costInfo JSON string in video responses.

@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"flag"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -13,40 +15,47 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/caiguanhao/ovopark"
 )
 
+type streamSession struct {
+	cmd    *exec.Cmd
+	cancel context.CancelFunc
+}
+
 var (
-	mpvCmds   []*exec.Cmd
-	mpvCmdsMu sync.Mutex
+	streamSessions   []streamSession
+	streamSessionsMu sync.Mutex
 )
 
-func trackMPV(cmd *exec.Cmd) {
-	mpvCmdsMu.Lock()
-	mpvCmds = append(mpvCmds, cmd)
-	mpvCmdsMu.Unlock()
+func trackStream(cmd *exec.Cmd, cancel context.CancelFunc) {
+	streamSessionsMu.Lock()
+	streamSessions = append(streamSessions, streamSession{cmd: cmd, cancel: cancel})
+	streamSessionsMu.Unlock()
 	go func() {
 		cmd.Wait()
 	}()
 }
 
-func killAllMPV() {
-	mpvCmdsMu.Lock()
-	defer mpvCmdsMu.Unlock()
-	for _, cmd := range mpvCmds {
-		cmd.Process.Signal(syscall.SIGTERM)
+func killAllStreams() {
+	streamSessionsMu.Lock()
+	defer streamSessionsMu.Unlock()
+	for _, s := range streamSessions {
+		s.cancel()
+		s.cmd.Process.Signal(syscall.SIGTERM)
 	}
 }
 
 func main() {
-	defer killAllMPV()
+	defer killAllStreams()
 
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
 		<-ch
-		killAllMPV()
+		killAllStreams()
 		os.Exit(0)
 	}()
 
@@ -298,7 +307,14 @@ func openDevices(client *ovopark.Client, devices []ovopark.Device) {
 			return
 		}
 
-		runMPV("", d.DeviceName, url)
+		cmd := runMPV("", d.DeviceName, url)
+		if cmd != nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			trackStream(cmd, cancel)
+			if playback.NetworkQualityQryAddr != "" {
+				startKeepAlive(ctx, playback.NetworkQualityQryAddr)
+			}
+		}
 	}
 }
 
@@ -311,6 +327,7 @@ func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
 		idx      int
 		name     string
 		url      string
+		addr     string
 		geometry string
 		err      error
 	}
@@ -339,6 +356,7 @@ func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
 				url = playback.FLV
 			}
 			r.url = url
+			r.addr = playback.NetworkQualityQryAddr
 			results[i] = r
 		}(i, d)
 	}
@@ -351,12 +369,19 @@ func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
 			fmt.Printf("[%d/%d] %s ❌ 没有可用的播放地址\n", r.idx+1, n, r.name)
 		} else {
 			fmt.Printf("[%d/%d] %s ✓\n", r.idx+1, n, r.name)
-			runMPV(r.geometry, r.name, r.url)
+			cmd := runMPV(r.geometry, r.name, r.url)
+			if cmd != nil {
+				ctx, cancel := context.WithCancel(context.Background())
+				trackStream(cmd, cancel)
+				if r.addr != "" {
+					startKeepAlive(ctx, r.addr)
+				}
+			}
 		}
 	}
 }
 
-func runMPV(geometry, title, url string) {
+func runMPV(geometry, title, url string) *exec.Cmd {
 	fmt.Printf("  启动 mpv: %s\n", title)
 	args := []string{
 		"--mute=yes",
@@ -370,9 +395,31 @@ func runMPV(geometry, title, url string) {
 	cmd := exec.Command("mpv", args...)
 	if err := cmd.Start(); err != nil {
 		fmt.Printf("  ❌ 启动 mpv 失败: %v\n", err)
-		return
+		return nil
 	}
-	trackMPV(cmd)
+	return cmd
+}
+
+func startKeepAlive(ctx context.Context, addr string) {
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if addr == "" {
+					return
+				}
+				resp, err := http.Get(addr)
+				if err != nil {
+					continue
+				}
+				resp.Body.Close()
+			}
+		}
+	}()
 }
 
 func confirm(prompt string, args ...any) bool {
