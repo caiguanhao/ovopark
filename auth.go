@@ -154,13 +154,13 @@ func (e *LoginError) Error() string {
 // Call this periodically to keep the session alive.
 func (c *Client) RefreshToken() error {
 	var resp struct {
-		Ticket string `json:"ticket"`
+		Token string `json:"token"`
 	}
-	if err := c.doWWWPOST("/api/ovopark-privilege/user/reFreshToken", nil, &resp); err != nil {
+	if err := c.doWWWGET("/api/ovopark-privilege/user/reFreshToken?token="+c.ticket, &resp); err != nil {
 		return err
 	}
-	if resp.Ticket != "" {
-		c.ticket = resp.Ticket
+	if resp.Token != "" {
+		c.ticket = resp.Token
 	}
 	return nil
 }

@@ -83,8 +83,24 @@ func main() {
 			fmt.Printf("✅ token 有效! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
 		} else {
 			fmt.Printf("⚠️ token 已失效: %v\n", err)
+			fmt.Println("正在尝试刷新 token...")
+			if refreshErr := client.RefreshToken(); refreshErr == nil {
+				if info, err = client.GetMyInfo(); err == nil {
+					fmt.Printf("✅ token 刷新成功! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
+					if saveErr := client.SaveToken(*tokenFile, info); saveErr != nil {
+						fmt.Printf("⚠️ 保存刷新后的 token 失败: %v\n", saveErr)
+					} else {
+						fmt.Printf("📁 刷新后的 token 已保存至 %s\n\n", *tokenFile)
+					}
+				} else {
+					fmt.Printf("⚠️ 刷新后仍无法验证: %v\n", err)
+					info = nil
+				}
+			} else {
+				fmt.Printf("⚠️ token 刷新失败: %v\n", refreshErr)
+				info = nil
+			}
 			fmt.Println()
-			info = nil
 		}
 	}
 	fmt.Println()
