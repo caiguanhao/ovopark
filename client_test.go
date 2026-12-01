@@ -2,9 +2,12 @@ package ovopark
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -132,6 +135,12 @@ func TestGetPlaybackURL(t *testing.T) {
 		if req.PlayCloudMediaFlag != 0 {
 			t.Errorf("expected playCloudMediaFlag 0, got %d", req.PlayCloudMediaFlag)
 		}
+		if req.Permanent != nil {
+			t.Errorf("expected permanent to be omitted, got %v", *req.Permanent)
+		}
+		if req.Timeout != nil {
+			t.Errorf("expected timeout to be omitted, got %v", *req.Timeout)
+		}
 		w.Write(wrapResponse(t, playback))
 	})
 	defer ts.Close()
@@ -216,6 +225,94 @@ func TestAuthHeader(t *testing.T) {
 	expected := "abc123 " + osName + " 1.0 SIMPLIFIED_CHINESE GMT+8:00 Chrome%E6%B5%8F%E8%A7%88%E5%99%A8 def456"
 	if header != expected {
 		t.Errorf("unexpected auth header:\n  got: %s\n  want: %s", header, expected)
+	}
+}
+
+func TestGetPlaybackURLWithOptions(t *testing.T) {
+	var raw map[string]json.RawMessage
+
+	ts, c := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read body: %v", err)
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Errorf("unmarshal body: %v", err)
+		}
+		w.Write(wrapResponse(t, PlaybackInfo{DeviceID: 5659155, TLSFLV: "https://example.com/live.flv"}))
+	})
+	defer ts.Close()
+
+	_, err := c.GetPlaybackURLWithOptions(5659155, PlaybackOptions{
+		Permanent: true,
+		Timeout:   1700000000,
+	})
+	if err != nil {
+		t.Fatalf("GetPlaybackURLWithOptions failed: %v", err)
+	}
+
+	if got := string(raw["permanent"]); got != "true" {
+		t.Errorf("expected permanent=true, got %s", got)
+	}
+	if got := string(raw["timeout"]); got != "1700000000" {
+		t.Errorf("expected timeout=1700000000, got %s", got)
+	}
+}
+
+func TestPreferredFLVURL(t *testing.T) {
+	cases := []struct {
+		name     string
+		playback PlaybackInfo
+		want     string
+	}{
+		{"tls preferred", PlaybackInfo{TLSFLV: "https://tls.flv", FLV: "http://plain.flv"}, "https://tls.flv"},
+		{"flv fallback", PlaybackInfo{FLV: "http://plain.flv"}, "http://plain.flv"},
+		{"none", PlaybackInfo{}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.playback.PreferredFLVURL(); got != tc.want {
+				t.Errorf("PreferredFLVURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	var nilPlayback *PlaybackInfo
+	if got := nilPlayback.PreferredFLVURL(); got != "" {
+		t.Errorf("nil PreferredFLVURL() = %q, want empty", got)
+	}
+}
+
+func TestRefreshTokenConcurrentWithAuthHeader(t *testing.T) {
+	ts, c := newTestServer(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "reFreshToken") {
+			w.Write(wrapResponse(t, map[string]string{"token": "new-ticket"}))
+			return
+		}
+		w.Write(wrapResponse(t, UserInfo{ID: 1, UserName: "tester"}))
+	})
+	defer ts.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := c.RefreshToken(); err != nil {
+				t.Errorf("RefreshToken: %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if header := c.authHeader(); header == "" {
+				t.Error("authHeader returned empty")
+			}
+		}()
+	}
+	wg.Wait()
+
+	if c.authHeader() == "" {
+		t.Error("auth header empty after refresh")
 	}
 }
 

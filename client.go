@@ -2,6 +2,7 @@ package ovopark
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,7 +38,8 @@ func genEagleEyeIDs() (sessionID, traceID string, err error) {
 }
 
 // Client is the OvoPark API client.
-// Setters are not goroutine-safe; configure the client before making concurrent requests.
+// Authentication state is safe for concurrent use, so playback supervisors can
+// refresh the ticket while other goroutines make API calls.
 type Client struct {
 	httpClient     *http.Client
 	bossBaseURL    string
@@ -50,6 +53,9 @@ type Client struct {
 	browserEncoded string
 	debug          bool
 	debugWriter    io.Writer
+
+	authMu    sync.RWMutex // guards ticket, deviceSerialNo, language, timezone
+	refreshMu sync.Mutex   // serializes RefreshToken calls
 }
 
 // NewClient creates a new Client with default settings.
@@ -93,22 +99,30 @@ func (c *Client) SetHTTPClient(hc *http.Client) {
 
 // SetTicket sets the authentication ticket (ovo_ticket).
 func (c *Client) SetTicket(ticket string) {
+	c.authMu.Lock()
 	c.ticket = ticket
+	c.authMu.Unlock()
 }
 
 // SetDeviceSerialNo sets the device serial number (ovo_deviceSerialNo).
 func (c *Client) SetDeviceSerialNo(serialNo string) {
+	c.authMu.Lock()
 	c.deviceSerialNo = serialNo
+	c.authMu.Unlock()
 }
 
 // DeviceSerialNo returns the device serial number.
 func (c *Client) DeviceSerialNo() string {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
 	return c.deviceSerialNo
 }
 
 // SetLanguage sets the language for the auth header (e.g., "SIMPLIFIED_CHINESE").
 func (c *Client) SetLanguage(lang string) {
+	c.authMu.Lock()
 	c.language = lang
+	c.authMu.Unlock()
 }
 
 // SetDebug enables or disables debug logging of requests and responses.
@@ -127,12 +141,16 @@ func (c *Client) SetDebugWriter(w io.Writer) {
 
 // SetTimezone sets the timezone for the auth header (e.g., "GMT+8:00").
 func (c *Client) SetTimezone(tz string) {
+	c.authMu.Lock()
 	c.timezone = tz
+	c.authMu.Unlock()
 }
 
 // authHeader builds the ovo-authorization header value.
 // Returns empty string when no ticket is set, so the header can be omitted.
 func (c *Client) authHeader() string {
+	c.authMu.RLock()
+	defer c.authMu.RUnlock()
 	if c.ticket == "" {
 		return ""
 	}
@@ -195,17 +213,9 @@ func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType st
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 
-	req.Header.Set("Accept", "application/json, text/plain, */*")
-	if auth := c.authHeader(); auth != "" {
-		req.Header.Set("ovo-authorization", auth)
-	}
-	sessionID, traceID, err := genEagleEyeIDs()
-	if err != nil {
+	if err := c.setCommonHeaders(req); err != nil {
 		return nil, err
 	}
-	req.Header.Set("eagleeye-sessionid", sessionID)
-	req.Header.Set("eagleeye-traceid", traceID)
-	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
 
 	if contentType != "" && body != nil {
 		req.Header.Set("Content-Type", contentType)
@@ -241,6 +251,47 @@ func (c *Client) doRawRequest(method, urlStr string, body []byte, contentType st
 	}
 
 	return respBody, nil
+}
+
+// setCommonHeaders adds the authentication and tracing headers used by the
+// web client to req.
+func (c *Client) setCommonHeaders(req *http.Request) error {
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	if auth := c.authHeader(); auth != "" {
+		req.Header.Set("Ovo-Authorization", auth)
+	}
+	sessionID, traceID, err := genEagleEyeIDs()
+	if err != nil {
+		return err
+	}
+	req.Header.Set("eagleeye-sessionid", sessionID)
+	req.Header.Set("eagleeye-traceid", traceID)
+	req.Header.Set("eagleeye-pappname", eagleEyeAppName)
+	return nil
+}
+
+// GetNetworkQuality requests the network quality stats URL returned by
+// startNewMediaPlay (PlaybackInfo.NetworkQualityQryAddr) and returns the HTTP
+// status code. The media server returns 404/410 once the playback session is
+// gone, which makes this a useful session-liveness probe.
+func (c *Client) GetNetworkQuality(ctx context.Context, addr string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, addr, nil)
+	if err != nil {
+		return 0, fmt.Errorf("create request: %w", err)
+	}
+	if err := c.setCommonHeaders(req); err != nil {
+		return 0, err
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("request: %w", err)
+	}
+	defer resp.Body.Close()
+	// Drain a small amount so the connection can be reused; the payload is
+	// tiny (a few hundred bytes of JSON).
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	return resp.StatusCode, nil
 }
 
 func (c *Client) doRequest(method, urlStr string, body []byte, contentType string, v any) error {

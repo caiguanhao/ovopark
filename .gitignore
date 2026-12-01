@@ -1,2 +1,3 @@
 /ovopark
-/*.token.json
+/cmd/ovopark/ovopark
+*.token.json

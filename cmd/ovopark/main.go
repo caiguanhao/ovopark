@@ -1,12 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
 	"math"
-	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,53 +13,22 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/caiguanhao/ovopark"
 )
 
-type streamSession struct {
-	cmd    *exec.Cmd
-	cancel context.CancelFunc
-}
-
-var (
-	streamSessions   []streamSession
-	streamSessionsMu sync.Mutex
-)
-
-func trackStream(cmd *exec.Cmd, cancel context.CancelFunc) {
-	streamSessionsMu.Lock()
-	streamSessions = append(streamSessions, streamSession{cmd: cmd, cancel: cancel})
-	streamSessionsMu.Unlock()
-	go func() {
-		cmd.Wait()
-	}()
-}
-
-func killAllStreams() {
-	streamSessionsMu.Lock()
-	defer streamSessionsMu.Unlock()
-	for _, s := range streamSessions {
-		s.cancel()
-		s.cmd.Process.Signal(syscall.SIGTERM)
-	}
-}
-
 func main() {
-	defer killAllStreams()
-
-	go func() {
-		ch := make(chan os.Signal, 1)
-		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
-		<-ch
-		killAllStreams()
-		os.Exit(0)
-	}()
+	console := newConsole()
 
 	debug := flag.Bool("debug", false, "打印所有 HTTP 请求和响应")
 	tokenFile := flag.String("token-file", "ovopark.token.json", "token 保存路径")
+	longPush := flag.Bool("long-push", false, "实验性：请求服务端长推（permanent/timeout），可能延长播放会话")
 	flag.Parse()
+
+	if _, err := exec.LookPath("mpv"); err != nil {
+		console.printf("❌ 未找到 mpv，请先安装（macOS: brew install mpv）\n")
+		return
+	}
 
 	client, err := ovopark.NewClient()
 	if err != nil {
@@ -70,59 +37,73 @@ func main() {
 	}
 	client.SetDebug(*debug)
 
-	fmt.Println("=== 万店掌 (OvoPark) 客户端 ===")
+	console.printf("=== 万店掌 (OvoPark) 客户端 ===\n")
 	if *debug {
-		fmt.Println("[DEBUG 模式已开启]")
+		console.printf("[DEBUG 模式已开启]\n")
 	}
 
 	// Try to load existing token
 	var info *ovopark.UserInfo
 	if td, err := client.LoadToken(*tokenFile); err == nil {
-		fmt.Printf("加载已保存的 token (用户: %s)...\n", td.UserName)
+		console.printf("加载已保存的 token (用户: %s)...\n", td.UserName)
 		if info, err = client.GetMyInfo(); err == nil {
-			fmt.Printf("✅ token 有效! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
+			console.printf("✅ token 有效! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
 		} else {
-			fmt.Printf("⚠️ token 已失效: %v\n", err)
-			fmt.Println("正在尝试刷新 token...")
+			console.printf("⚠️ token 已失效: %v\n", err)
+			console.printf("正在尝试刷新 token...\n")
 			if refreshErr := client.RefreshToken(); refreshErr == nil {
 				if info, err = client.GetMyInfo(); err == nil {
-					fmt.Printf("✅ token 刷新成功! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
+					console.printf("✅ token 刷新成功! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
 					if saveErr := client.SaveToken(*tokenFile, info); saveErr != nil {
-						fmt.Printf("⚠️ 保存刷新后的 token 失败: %v\n", saveErr)
+						console.printf("⚠️ 保存刷新后的 token 失败: %v\n", saveErr)
 					} else {
-						fmt.Printf("📁 刷新后的 token 已保存至 %s\n\n", *tokenFile)
+						console.printf("📁 刷新后的 token 已保存至 %s\n\n", *tokenFile)
 					}
 				} else {
-					fmt.Printf("⚠️ 刷新后仍无法验证: %v\n", err)
+					console.printf("⚠️ 刷新后仍无法验证: %v\n", err)
 					info = nil
 				}
 			} else {
-				fmt.Printf("⚠️ token 刷新失败: %v\n", refreshErr)
+				console.printf("⚠️ token 刷新失败: %v\n", refreshErr)
 				info = nil
 			}
-			fmt.Println()
+			console.printf("\n")
 		}
 	}
-	fmt.Println()
+	console.printf("\n")
 
 	// Step 1: Login if needed
 	if info == nil {
-		info = login(client)
+		info = login(console, client)
 		if info == nil {
 			return
 		}
 		if err := client.SaveToken(*tokenFile, info); err != nil {
-			fmt.Printf("⚠️ 保存 token 失败: %v\n", err)
+			console.printf("⚠️ 保存 token 失败: %v\n", err)
 		} else {
-			fmt.Printf("📁 token 已保存至 %s\n\n", *tokenFile)
+			console.printf("📁 token 已保存至 %s\n\n", *tokenFile)
 		}
 	}
 
+	refresher := newTokenRefresher(client, *tokenFile, info, console)
+	renewer := newStreamRenewer(client, refresher, console, *longPush, min(runtime.NumCPU(), 4))
+	manager := newStreamManager(renewer, console, *debug)
+	defer manager.stopAll()
+
+	go func() {
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+		<-ch
+		console.printf("\n正在停止所有视频流...\n")
+		manager.stopAll()
+		os.Exit(0)
+	}()
+
 	// Main loop
 	for {
-		store, back := selectStore(client, info.EnterpriseID)
+		store, back := selectStore(console, client, info.EnterpriseID)
 		if back {
-			fmt.Println("再见!")
+			console.printf("再见!\n")
 			return
 		}
 		if store == nil {
@@ -130,7 +111,7 @@ func main() {
 		}
 
 		for {
-			devices, back := selectDevices(client, store.ID)
+			devices, back := selectDevices(console, client, store.ID)
 			if back {
 				break
 			}
@@ -138,35 +119,34 @@ func main() {
 				continue
 			}
 
-			openDevices(client, devices)
+			openDevices(console, manager, devices)
 			break
 		}
 	}
 }
 
-func login(client *ovopark.Client) *ovopark.UserInfo {
-	reader := bufio.NewReader(os.Stdin)
-
-	fmt.Print("手机号: ")
-	username, _ := reader.ReadString('\n')
-	username = strings.TrimSpace(username)
-
-	fmt.Print("密码: ")
-	password, _ := reader.ReadString('\n')
-	password = strings.TrimSpace(password)
+func login(c *console, client *ovopark.Client) *ovopark.UserInfo {
+	username, ok := c.ask("手机号: ")
+	if !ok {
+		return nil
+	}
+	password, ok := c.ask("密码: ")
+	if !ok {
+		return nil
+	}
 
 	if username == "" || password == "" {
-		fmt.Println("用户名和密码不能为空。")
+		c.printf("用户名和密码不能为空。\n")
 		return nil
 	}
 
-	fmt.Println("正在初始化会话...")
+	c.printf("正在初始化会话...\n")
 	if err := client.InitSession(); err != nil {
-		fmt.Printf("❌ 初始化会话失败: %v\n", err)
+		c.printf("❌ 初始化会话失败: %v\n", err)
 		return nil
 	}
 
-	fmt.Println("正在登录...")
+	c.printf("正在登录...\n")
 	info, err := client.Login(ovopark.LoginRequest{
 		UserName:       username,
 		Password:       ovopark.HashPassword(password),
@@ -176,85 +156,79 @@ func login(client *ovopark.Client) *ovopark.UserInfo {
 		NationalCode:   "86",
 	})
 	if err != nil {
-		fmt.Printf("❌ 登录失败: %v\n", err)
+		c.printf("❌ 登录失败: %v\n", err)
 		return nil
 	}
 
-	fmt.Printf("✅ 登录成功! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
+	c.printf("✅ 登录成功! 用户: %s (ID: %d, 企业ID: %d)\n\n", info.UserName, info.ID, info.EnterpriseID)
 	return info
 }
 
-func selectStore(client *ovopark.Client, enterpriseID int64) (*ovopark.Store, bool) {
-	fmt.Println("正在加载门店列表...")
+func selectStore(c *console, client *ovopark.Client, enterpriseID int64) (*ovopark.Store, bool) {
+	c.printf("正在加载门店列表...\n")
 	stores, total, err := client.ListStores(enterpriseID, 1, 200)
 	if err != nil {
-		fmt.Printf("❌ 加载门店列表失败: %v\n", err)
+		c.printf("❌ 加载门店列表失败: %v\n", err)
 		return nil, true
 	}
 
 	if len(stores) == 0 {
-		fmt.Println("没有找到门店。")
+		c.printf("没有找到门店。\n")
 		return nil, true
 	}
 
-	fmt.Printf("共 %d 个门店:\n\n", total)
+	c.printf("共 %d 个门店:\n\n", total)
 	for i, s := range stores {
 		loc := s.Location
 		if s.OrganizeName != "" {
 			loc = s.OrganizeName
 		}
-		fmt.Printf("  %3d. %s (%s) - %d个摄像头\n", i+1, s.Name, loc, s.DevCount)
+		c.printf("  %3d. %s (%s) - %d个摄像头\n", i+1, s.Name, loc, s.DevCount)
 	}
-	fmt.Println("   0. 退出")
+	c.printf("   0. 退出\n")
 
-	fmt.Println()
-	fmt.Print("请选择门店 (输入序号): ")
-	var choice string
-	fmt.Scanln(&choice)
-
-	if choice == "0" || choice == "" {
+	c.printf("\n")
+	choice, ok := c.ask("请选择门店 (输入序号): ")
+	if !ok || choice == "0" || choice == "" {
 		return nil, true
 	}
 
 	idx, err := strconv.Atoi(choice)
 	if err != nil || idx < 1 || idx > len(stores) {
-		fmt.Println("无效的选择，请重试。")
+		c.printf("无效的选择，请重试。\n")
 		return nil, false
 	}
 
 	return &stores[idx-1], false
 }
 
-func selectDevices(client *ovopark.Client, storeID int64) ([]ovopark.Device, bool) {
-	fmt.Printf("正在加载摄像头列表...\n")
+func selectDevices(c *console, client *ovopark.Client, storeID int64) ([]ovopark.Device, bool) {
+	c.printf("正在加载摄像头列表...\n")
 	devices, err := client.ListDevices(storeID)
 	if err != nil {
-		fmt.Printf("❌ 加载摄像头失败: %v\n", err)
+		c.printf("❌ 加载摄像头失败: %v\n", err)
 		return nil, true
 	}
 
 	if len(devices) == 0 {
-		fmt.Println("该门店没有摄像头。")
+		c.printf("该门店没有摄像头。\n")
 		return nil, true
 	}
 
-	fmt.Printf("共 %d 个摄像头:\n\n", len(devices))
+	c.printf("共 %d 个摄像头:\n\n", len(devices))
 	for i, d := range devices {
 		status := "离线"
 		if d.Online == 1 {
 			status = "在线"
 		}
-		fmt.Printf("  %3d. %s [%s]\n", i+1, d.DeviceName, status)
+		c.printf("  %3d. %s [%s]\n", i+1, d.DeviceName, status)
 	}
-	fmt.Println("   0. 返回")
-	fmt.Println("   直接回车 = 全部打开")
+	c.printf("   0. 返回\n")
+	c.printf("   直接回车 = 全部打开\n")
 
-	fmt.Println()
-	fmt.Print("请选择摄像头 (输入序号，多个用逗号分隔): ")
-	input, _ := bufio.NewReader(os.Stdin).ReadString('\n')
-	input = strings.TrimSpace(input)
-
-	if input == "0" {
+	c.printf("\n")
+	input, ok := c.ask("请选择摄像头 (输入序号，多个用逗号分隔): ")
+	if !ok || input == "0" {
 		return nil, true
 	}
 
@@ -277,73 +251,63 @@ func selectDevices(client *ovopark.Client, storeID int64) ([]ovopark.Device, boo
 	}
 
 	if len(selected) == 0 {
-		fmt.Println("没有有效选择，请重试。")
+		c.printf("没有有效选择，请重试。\n")
 		return nil, false
 	}
 
 	return selected, false
 }
 
-func openDevices(client *ovopark.Client, devices []ovopark.Device) {
+func openDevices(c *console, manager *streamManager, devices []ovopark.Device) {
 	n := len(devices)
 	rows, cols := arrange(n)
 
 	if n > 1 {
-		fmt.Printf("\n平铺: %d行 x %d列\n", rows, cols)
-		if !confirm("将打开 %d 个摄像头，确认?", n) {
+		c.printf("\n平铺: %d行 x %d列\n", rows, cols)
+		if !c.confirm("将打开 %d 个摄像头，确认?", n) {
 			return
 		}
-		fmt.Println()
+		c.printf("\n")
 	}
 
 	batch := n > 1
 
 	if batch {
-		openBatch(client, devices, cols)
+		openBatch(c, manager, devices, cols)
 	} else {
 		d := devices[0]
-		fmt.Printf("\n%s\n", d.DeviceName)
-		playback, err := client.GetPlaybackURL(d.DeviceID)
+		c.printf("\n%s\n", d.DeviceName)
+		playback, err := manager.renewer.getPlaybackURL(context.Background(), d.DeviceID)
 		if err != nil {
-			fmt.Printf("  ❌ 获取失败: %v\n", err)
+			c.printf("  ❌ 获取失败: %v\n", err)
 			return
 		}
-		printPlayback(playback)
+		printPlayback(c, playback)
 
-		url := playback.TLSFLV
-		if url == "" {
-			url = playback.FLV
-		}
-		if url == "" {
-			fmt.Println("  ❌ 没有可用的播放地址")
+		if playback.PreferredFLVURL() == "" {
+			c.printf("  ❌ 没有可用的播放地址\n")
 			return
 		}
 
-		if !confirm("用 mpv 打开?") {
+		if !c.confirm("用 mpv 打开?") {
 			return
 		}
 
-		cmd := runMPV("", d.DeviceName, url)
-		if cmd != nil {
-			ctx, cancel := context.WithCancel(context.Background())
-			trackStream(cmd, cancel)
-			if playback.NetworkQualityQryAddr != "" {
-				startKeepAlive(ctx, playback.NetworkQualityQryAddr)
-			}
-		}
+		manager.start(supervisorConfig{
+			device:  d,
+			prefix:  "[" + d.DeviceName + "]",
+			initial: playback,
+		})
 	}
 }
 
-func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
+func openBatch(c *console, manager *streamManager, devices []ovopark.Device, cols int) {
 	n := len(devices)
-	conc := runtime.NumCPU()
-	sem := make(chan struct{}, conc)
 
 	type result struct {
 		idx      int
-		name     string
-		url      string
-		addr     string
+		device   ovopark.Device
+		playback *ovopark.PlaybackInfo
 		geometry string
 		err      error
 	}
@@ -354,96 +318,35 @@ func openBatch(client *ovopark.Client, devices []ovopark.Device, cols int) {
 		wg.Add(1)
 		go func(i int, d ovopark.Device) {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
 
-			r := result{idx: i, name: d.DeviceName}
+			r := result{idx: i, device: d}
 			r.geometry = mpvGeometry(i, cols, n)
 
-			fmt.Printf("[%d/%d] 正在获取 %s 的直播地址...\n", i+1, n, d.DeviceName)
-			playback, err := client.GetPlaybackURL(d.DeviceID)
-			if err != nil {
-				r.err = err
-				results[i] = r
-				return
-			}
-			url := playback.TLSFLV
-			if url == "" {
-				url = playback.FLV
-			}
-			r.url = url
-			r.addr = playback.NetworkQualityQryAddr
+			c.printf("[%d/%d] 正在获取 %s 的直播地址...\n", i+1, n, d.DeviceName)
+			playback, err := manager.renewer.getPlaybackURL(context.Background(), d.DeviceID)
+			r.playback = playback
+			r.err = err
 			results[i] = r
 		}(i, d)
 	}
 	wg.Wait()
 
 	for _, r := range results {
+		name := r.device.DeviceName
 		if r.err != nil {
-			fmt.Printf("[%d/%d] %s ❌ %v\n", r.idx+1, n, r.name, r.err)
-		} else if r.url == "" {
-			fmt.Printf("[%d/%d] %s ❌ 没有可用的播放地址\n", r.idx+1, n, r.name)
+			c.printf("[%d/%d] %s ❌ %v\n", r.idx+1, n, name, r.err)
+		} else if r.playback.PreferredFLVURL() == "" {
+			c.printf("[%d/%d] %s ❌ 没有可用的播放地址\n", r.idx+1, n, name)
 		} else {
-			fmt.Printf("[%d/%d] %s ✓\n", r.idx+1, n, r.name)
-			cmd := runMPV(r.geometry, r.name, r.url)
-			if cmd != nil {
-				ctx, cancel := context.WithCancel(context.Background())
-				trackStream(cmd, cancel)
-				if r.addr != "" {
-					startKeepAlive(ctx, r.addr)
-				}
-			}
+			c.printf("[%d/%d] %s ✓\n", r.idx+1, n, name)
+			manager.start(supervisorConfig{
+				device:   r.device,
+				prefix:   fmt.Sprintf("[%d/%d] %s", r.idx+1, n, name),
+				geometry: r.geometry,
+				initial:  r.playback,
+			})
 		}
 	}
-}
-
-func runMPV(geometry, title, url string) *exec.Cmd {
-	fmt.Printf("  启动 mpv: %s\n", title)
-	args := []string{
-		"--mute=yes",
-		"--force-window=immediate",
-		"--title=" + title,
-		url,
-	}
-	if geometry != "" {
-		args = append(args, "--geometry="+geometry)
-	}
-	cmd := exec.Command("mpv", args...)
-	if err := cmd.Start(); err != nil {
-		fmt.Printf("  ❌ 启动 mpv 失败: %v\n", err)
-		return nil
-	}
-	return cmd
-}
-
-func startKeepAlive(ctx context.Context, addr string) {
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if addr == "" {
-					return
-				}
-				resp, err := http.Get(addr)
-				if err != nil {
-					continue
-				}
-				resp.Body.Close()
-			}
-		}
-	}()
-}
-
-func confirm(prompt string, args ...any) bool {
-	fmt.Printf(prompt+" (Y/n): ", args...)
-	var choice string
-	fmt.Scanln(&choice)
-	choice = strings.TrimSpace(strings.ToLower(choice))
-	return choice == "" || choice == "y" || choice == "yes"
 }
 
 func arrange(size int) (rows, cols int) {
@@ -472,23 +375,23 @@ func mpvGeometry(nth, cols, size int) string {
 	return fmt.Sprintf("%d%%+%d%%+%d%%", w, x, y)
 }
 
-func printPlayback(p *ovopark.PlaybackInfo) {
+func printPlayback(c *console, p *ovopark.PlaybackInfo) {
 	if p.TLSFLV != "" {
-		fmt.Printf("  FLV (HTTPS):  %s\n", p.TLSFLV)
+		c.printf("  FLV (HTTPS):  %s\n", p.TLSFLV)
 	}
 	if p.TLSHLS != "" {
-		fmt.Printf("  HLS (HTTPS):  %s\n", p.TLSHLS)
+		c.printf("  HLS (HTTPS):  %s\n", p.TLSHLS)
 	}
 	if p.FLV != "" {
-		fmt.Printf("  FLV (HTTP):   %s\n", p.FLV)
+		c.printf("  FLV (HTTP):   %s\n", p.FLV)
 	}
 	if p.RTSP != "" {
-		fmt.Printf("  RTSP:         %s\n", p.RTSP)
+		c.printf("  RTSP:         %s\n", p.RTSP)
 	}
 	if p.RTMP != "" {
-		fmt.Printf("  RTMP:         %s\n", p.RTMP)
+		c.printf("  RTMP:         %s\n", p.RTMP)
 	}
-	fmt.Printf("  编码:          %s\n", p.VEncodingName)
-	fmt.Printf("  设备型号:      %s\n", p.MainDeviceType)
-	fmt.Printf("  会话ID:        %s\n", p.SessionID)
+	c.printf("  编码:          %s\n", p.VEncodingName)
+	c.printf("  设备型号:      %s\n", p.MainDeviceType)
+	c.printf("  会话ID:        %s\n", p.SessionID)
 }

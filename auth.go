@@ -30,13 +30,16 @@ func (c *Client) LoadToken(path string) (*TokenData, error) {
 	if err := json.Unmarshal(data, &td); err != nil {
 		return nil, err
 	}
+	c.authMu.Lock()
 	c.ticket = td.Token
 	c.deviceSerialNo = td.DeviceSerialNo
+	c.authMu.Unlock()
 	return &td, nil
 }
 
 // SaveToken saves the current authentication state to a file.
 func (c *Client) SaveToken(path string, info *UserInfo) error {
+	c.authMu.RLock()
 	td := TokenData{
 		Token:          c.ticket,
 		DeviceSerialNo: c.deviceSerialNo,
@@ -44,6 +47,7 @@ func (c *Client) SaveToken(path string, info *UserInfo) error {
 		UserName:       info.UserName,
 		EnterpriseID:   info.EnterpriseID,
 	}
+	c.authMu.RUnlock()
 	data, err := json.MarshalIndent(td, "", "  ")
 	if err != nil {
 		return err
@@ -85,17 +89,22 @@ func (c *Client) InitSession() error {
 		return fmt.Errorf("init session: HTTP %d", resp.StatusCode)
 	}
 
-	c.extractCookie("ovo_deviceSerialNo", &c.deviceSerialNo)
+	if value := c.cookieValue("ovo_deviceSerialNo"); value != "" {
+		c.authMu.Lock()
+		c.deviceSerialNo = value
+		c.authMu.Unlock()
+	}
 	return nil
 }
 
-func (c *Client) extractCookie(name string, dst *string) {
+// cookieValue returns the value of the named cookie, or "" if absent.
+func (c *Client) cookieValue(name string) string {
 	for _, cookie := range c.httpClient.Jar.Cookies(c.wwwParsedURL) {
 		if cookie.Name == name && cookie.Value != "" {
-			*dst = cookie.Value
-			return
+			return cookie.Value
 		}
 	}
+	return ""
 }
 
 // HashPassword returns the MD5 hex digest of the password.
@@ -120,14 +129,18 @@ func (c *Client) Login(req LoginRequest) (*UserInfo, error) {
 		return nil, &LoginError{Result: loginResp.Result, Description: errDesc}
 	}
 
-	c.ticket = loginResp.Token
-	if c.ticket == "" {
-		c.extractCookie("ovo_ticket", &c.ticket)
+	ticket := loginResp.Token
+	if ticket == "" {
+		ticket = c.cookieValue("ovo_ticket")
 	}
-	c.deviceSerialNo = loginResp.DeviceSerialNo
-	if c.deviceSerialNo == "" {
-		c.extractCookie("ovo_deviceSerialNo", &c.deviceSerialNo)
+	serialNo := loginResp.DeviceSerialNo
+	if serialNo == "" {
+		serialNo = c.cookieValue("ovo_deviceSerialNo")
 	}
+	c.authMu.Lock()
+	c.ticket = ticket
+	c.deviceSerialNo = serialNo
+	c.authMu.Unlock()
 
 	return &UserInfo{
 		ID:           loginResp.UserID,
@@ -151,16 +164,25 @@ func (e *LoginError) Error() string {
 }
 
 // RefreshToken refreshes the authentication ticket.
-// Call this periodically to keep the session alive.
+// It is safe to call concurrently; refreshes are serialized.
 func (c *Client) RefreshToken() error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	c.authMu.RLock()
+	ticket := c.ticket
+	c.authMu.RUnlock()
+
 	var resp struct {
 		Token string `json:"token"`
 	}
-	if err := c.doWWWGET("/api/ovopark-privilege/user/reFreshToken?token="+c.ticket, &resp); err != nil {
+	if err := c.doWWWGET("/api/ovopark-privilege/user/reFreshToken?token="+ticket, &resp); err != nil {
 		return err
 	}
 	if resp.Token != "" {
+		c.authMu.Lock()
 		c.ticket = resp.Token
+		c.authMu.Unlock()
 	}
 	return nil
 }
@@ -203,6 +225,8 @@ func (c *Client) RegisterGeetest() (*GeetestRegisterResponse, error) {
 
 // SetCookies sets auth from a cookie map.
 func (c *Client) SetCookies(cookies map[string]string) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
 	if ticket, ok := cookies["ovo_ticket"]; ok {
 		c.ticket = ticket
 	}
